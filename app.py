@@ -12,7 +12,7 @@ try:
 except ImportError:
     pyzipper = None
 
-VERSION = 23
+VERSION = 24
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, 'data')
 FILES = os.path.join(DATA, 'files')
@@ -27,7 +27,7 @@ KINDS = ['clients', 'cases', 'properties', 'installments', 'payments', 'notes', 
 CASE_CHILDREN = ('properties', 'installments', 'payments', 'notes', 'reminders', 'expenses', 'smslog')
 DEFAULT_SETTINGS = {
     'stages': ['عقد قرارداد', 'تکمیل مدارک', 'نقشه‌برداری', 'بنیاد مسکن', 'ثبت در سامانه', 'روزنامه', 'تحویل سند', 'تکمیل شد'],
-    'url': '', 'backup_dir': '', 'backup_password': '', 'open_browser': True, 'stage_alert_days': 30,
+    'url': '', 'backup_dir': '', 'backup_dir2': '', 'backup_password': '', 'open_browser': True, 'stage_alert_days': 30,
     'checklist': ['کارت ملی', 'شناسنامه', 'سند مالکیت', 'قرارداد امضاشده'],
     'contract_template': '',
     'tapin_token': '', 'tapin_shop_id': '', 'tapin_base': 'https://api.tapin.ir/api/v2/public',
@@ -461,6 +461,58 @@ def backup_dir(st=None):
 def same_drive(d):
     return os.path.splitdrive(os.path.abspath(d))[0].upper() == os.path.splitdrive(BASE)[0].upper()
 
+def cloud_root():
+    """the folder a cloud client already syncs on this computer (OneDrive / Google Drive / Dropbox / iCloud). '' = none"""
+    cands = []
+    for k in ('OneDrive', 'OneDriveConsumer', 'OneDriveCommercial'):
+        v = os.environ.get(k)
+        if v: cands.append(v)
+    home = os.path.expanduser('~')
+    for n in ('OneDrive', 'Google Drive', 'GoogleDrive', 'My Drive', 'Dropbox', 'iCloudDrive'):
+        cands.append(os.path.join(home, n))
+    if os.name == 'nt':                               # Google Drive for desktop mounts a drive letter (G:\My Drive)
+        for l in 'GHIJ':
+            cands.append(l + ':\\My Drive')
+    for p in cands:
+        try:
+            if p and os.path.isdir(p): return p
+        except Exception: pass
+    return ''
+
+def backup_dir2(st=None):
+    """the second backup folder that is copied automatically: the one in the settings, else
+    «SilverMap-Backup» inside the cloud folder this computer already syncs. '' = off"""
+    if st is None:
+        c = db(); st = settings(c); c.close()
+    if os.path.exists(os.path.join(BASE, 'nocloud.txt')) or os.path.exists(os.path.join(DATA, 'nocloud.txt')):
+        return ''                                     # a «nocloud.txt» file in the project folder turns the cloud copy off
+    d = (st.get('backup_dir2') or '').strip()
+    if d == '-': return ''
+    if d: return d
+    root = cloud_root()
+    return os.path.join(root, 'SilverMap-Backup') if root else ''
+
+def cloud_copy(st, d, names):
+    """copy each new backup ZIP into the cloud-synced folder. Nothing here talks to the internet:
+    the cloud client that owns the folder uploads it. The last 30 daily copies are kept there too."""
+    d2 = backup_dir2(st)
+    if not d2 or os.path.abspath(d2) == os.path.abspath(d):
+        return ''
+    try:
+        os.makedirs(d2, exist_ok=True)
+    except Exception as e:
+        print('cloud backup folder cannot be made:', e); return ''
+    for n in names:
+        src = os.path.join(d, n)
+        if os.path.isfile(src):
+            try: shutil.copyfile(src, os.path.join(d2, n))
+            except Exception as e: print('cloud backup copy failed', n, e)
+    old = sorted(f for f in os.listdir(d2) if f.startswith('daily-') and f.endswith('.zip'))
+    for f in old[:-30]:
+        try: os.remove(os.path.join(d2, f))
+        except Exception: pass
+    return d2
+
 def open_zip(path, mode, pw=''):
     if pyzipper and (pw or mode == 'r'):
         z = pyzipper.AESZipFile(path, mode, compression=zipfile.ZIP_DEFLATED,
@@ -494,6 +546,7 @@ def make_backup(kind='manual'):
         dailies = sorted(f for f in os.listdir(d) if f.startswith('daily-'))
         for f in dailies[:-30]:
             os.remove(os.path.join(d, f))
+        cloud_copy(st, d, names)
         return names[0]
 
 def schedule_backup():
@@ -531,14 +584,24 @@ def restore_zip(path, pw=''):
 @app.route('/api/backup/list')
 def backup_list():
     if not role_ok(): return forbid()
-    d = backup_dir()
-    items = []
-    for f in os.listdir(d):
-        if f.endswith('.zip'):
-            p = os.path.join(d, f)
-            items.append({'name': f, 'size': os.path.getsize(p), 'mtime': dt.datetime.fromtimestamp(os.path.getmtime(p)).strftime('%Y-%m-%d %H:%M')})
-    items.sort(key=lambda x: x['mtime'], reverse=True)
-    return jsonify(dir=d, same_drive=same_drive(d), items=items, aes=bool(pyzipper))
+    def lst(d):
+        out = []
+        if d and os.path.isdir(d):
+            for f in os.listdir(d):
+                if f.endswith('.zip'):
+                    p = os.path.join(d, f)
+                    out.append({'name': f, 'size': os.path.getsize(p), 'mtime': dt.datetime.fromtimestamp(os.path.getmtime(p)).strftime('%Y-%m-%d %H:%M')})
+            out.sort(key=lambda x: x['mtime'], reverse=True)
+        return out
+    c = db(); st = settings(c); c.close()
+    d = backup_dir(st); items = lst(d)
+    own = (st.get('backup_dir2') or '').strip()
+    d2 = backup_dir2(st); cloud = lst(d2)
+    return jsonify(dir=d, same_drive=same_drive(d), items=items, aes=bool(pyzipper),
+                   dir2=d2, cloud=cloud[:5], cloud_n=len(cloud), cloud_auto=bool(d2) and not own,
+                   cloud_root=cloud_root(),
+                   cloud_same=bool(d2) and os.path.abspath(d2) == os.path.abspath(d),
+                   cloud_same_drive=bool(d2) and same_drive(d2))
 
 @app.route('/api/backup/run', methods=['POST'])
 def backup_run():
@@ -549,15 +612,24 @@ def backup_run():
 @app.route('/api/backup/dir', methods=['POST'])
 def backup_setdir():
     if not role_ok(): return forbid()
-    d = ((request.json or {}).get('dir') or '').strip()
+    b = request.json or {}
+    d = (b.get('dir') or '').strip()
+    d2 = (b.get('dir2') or '').strip() if 'dir2' in b else None
+    def writable(p, label):
+        os.makedirs(p, exist_ok=True)
+        t = os.path.join(p, '.w'); open(t, 'w').write('x'); os.remove(t)
     try:
-        if d:
-            os.makedirs(d, exist_ok=True)
-            t = os.path.join(d, '.w'); open(t, 'w').write('x'); os.remove(t)
+        if d: writable(d, '')
     except Exception as e:
         return jsonify(ok=False, msg='این مسیر قابل نوشتن نیست: ' + str(e))
-    c = db(); set_raw(c, 'backup_dir', d); c.close()
-    return jsonify(ok=True, dir=backup_dir(), same_drive=same_drive(backup_dir()))
+    if d2:
+        try: writable(d2, '')
+        except Exception as e:
+            return jsonify(ok=False, msg='پوشه‌ی ابری (پوشه‌ی دوم) قابل نوشتن نیست: ' + str(e))
+    c = db(); set_raw(c, 'backup_dir', d)
+    if d2 is not None: set_raw(c, 'backup_dir2', d2)
+    c.close()
+    return jsonify(ok=True, dir=backup_dir(), same_drive=same_drive(backup_dir()), dir2=backup_dir2())
 
 @app.route('/api/backup/restore', methods=['POST'])
 def backup_restore():
