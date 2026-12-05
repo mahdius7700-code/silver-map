@@ -377,40 +377,6 @@ VK_JS = r"""
 })()
 """
 
-# ============================================================== answered natural-resources inquiries robot
-NI_PHASES = ['login', 'nav', 'scan']
-NI_PHASE_FA = {'login': 'ورود', 'nav': 'رفتن به فهرست درخواست‌ها', 'scan': 'دریافت پاسخ استعلام‌ها'}
-
-NI_JS = r"""
-(() => {
- if (window.__ni) return;
- const N = window.__sm.N;
- const vis = e => { if (!e || !e.getClientRects || !e.getClientRects().length) return false; const s = getComputedStyle(e); return s.visibility !== 'hidden' && s.display !== 'none'; };
- let seq = 0;
- const DL = /دانلود|دریافت|download|پاسخاستعلام|مشاهدهپاسخ|فایلپاسخ/;
- const rows = () => {
-   let trs = [...document.querySelectorAll('tr')].filter(vis);
-   if (!trs.length) trs = [...document.querySelectorAll('[role=row]')].filter(vis);
-   let heads = []; const out = [];
-   for (const tr of trs) {
-     const cells = [...tr.children];
-     if (tr.querySelector('th') || tr.closest('thead') || cells.some(c => c.getAttribute('role') === 'columnheader')) { heads = cells.map(c => (c.innerText || '').replace(/\s+/g, ' ').trim()); continue; }
-     if (cells.length < 2) continue;
-     const T = cells.map(c => (c.innerText || '').replace(/\s+/g, ' ').trim());
-     if (!T.some(t => t)) continue;
-     let btn = null;
-     for (const e of tr.querySelectorAll('button,a,[role=button],i,span,svg')) { if (!vis(e)) continue;
-       const t = N([e.innerText, e.getAttribute('title'), e.getAttribute('aria-label'), e.getAttribute('class'), e.getAttribute('href'), e.getAttribute('download') !== null ? 'download' : ''].join(' '));
-       if (DL.test(t)) { btn = e.closest('button,a,[role=button]') || e; break; } }
-     let id = null; if (btn) { id = 'q' + (++seq); btn.setAttribute('data-vk', id); }
-     out.push({cells: T, heads, btn: id});
-   }
-   return {rows: out};
- };
- window.__ni = {rows};
-})()
-"""
-
 # ============================================================== browser launch
 PORT = 9333
 EDGE_PATHS = [
@@ -474,7 +440,6 @@ class Bot:
         self.on_pdf = None           # set by app.py: (pdf bytes, case_id, prop_id) -> doc id
         self.on_vk = None            # set by app.py: (profile, record dict incl. pdf bytes) -> None
         self.on_nr = None            # set by app.py: (case_id, prop_id, code) -> None   (natural-resources tracking code)
-        self.on_ni = None            # set by app.py: (record dict incl. pdf bytes) -> None   (answered natural-resources inquiry)
         self._nr_pg = None           # the tab the natural-resources flow lives in (the portal may open a new tab)
         self.go_ev = threading.Event()   # the person pressed «ادامه» while the robot waits for them
         self._hooked = set()
@@ -508,11 +473,6 @@ class Bot:
             old = list(self.st.get('log') or [])
             r = self.start_vk(dict(self.last_cmd, start=ph, resume=True))
             if r.get('ok'): self.st['log'] = old + ['— ادامه از مرحله‌ی «%s» —' % VK_PHASE_FA.get(ph, ph)] + self.st['log']
-            return r
-        if self.last_cmd.get('flow') == 'ni':
-            old = list(self.st.get('log') or [])
-            r = self.start_ni(dict(self.last_cmd, start=ph, resume=True))
-            if r.get('ok'): self.st['log'] = old + ['— ادامه از مرحله‌ی «%s» —' % NI_PHASE_FA.get(ph, ph)] + self.st['log']
             return r
         if self.last_cmd.get('flow') == 'nr':
             old = list(self.st.get('log') or [])
@@ -571,18 +531,6 @@ class Bot:
         self.q.put((dict(cmd, type='vk', flow='vk'), None, {}))
         return {'ok': True}
 
-    def start_ni(self, cmd):
-        if self.st.get('running'):
-            return {'ok': False, 'msg': 'ربات در حال اجراست.'}
-        self.stop_ev.clear(); self.go_ev.clear()
-        if cmd.get('start', 'login') == 'login': self._nr_pg = None
-        self.st = self._blank()
-        self.st['running'] = True; self.st['flow'] = 'ni'
-        self.log('شروع ربات دریافت پاسخ استعلام‌های منابع طبیعی…', phase=cmd.get('start', 'login'))
-        self._ensure_thread()
-        self.q.put((dict(cmd, type='ni', flow='ni'), None, {}))
-        return {'ok': True}
-
     def start_nr(self, cmd):
         if self.st.get('running'):
             return {'ok': False, 'msg': 'ربات در حال اجراست.'}
@@ -631,8 +579,6 @@ class Bot:
                         self._run_nr(ctx, cmd)
                     elif kind == 'vk':
                         self._run_vk(ctx, cmd)
-                    elif kind == 'ni':
-                        self._run_ni(ctx, cmd)
                 except Stopped:
                     self.log('ربات متوقف شد. با «ادامه از همین‌جا» می‌توانید از همان مرحله ادامه دهید.', awaiting=False)
                 except Exception as e:
@@ -1942,90 +1888,3 @@ class Bot:
             if not self.wait_for(changed, 20, 1.0):
                 self.log('صفحه‌ی %d باز نشد؛ پایان پیمایش.' % pageno); break
         self.log('تمام شد: %d وکالتنامه‌ی جدید، %d از قبل دیده‌شده، %d سند از نوع دیگر%s.' % (new, skipped_seen, skipped_type, ('، %d مورد ناموفق' % len(failed)) if failed else ''), awaiting=False)
-
-
-
-
-    # ============================================================ answered inquiries robot (list of requests -> answer PDFs)
-    def _run_ni(self, ctx, cmd):
-        start = cmd.get('start', 'login')
-        self.last_cmd = {k: v for k, v in cmd.items() if k != 'type'}
-        for ph in NI_PHASES[NI_PHASES.index(start):]:
-            self.st['resume'] = ph
-            if self.stop_ev.is_set(): raise Stopped()
-            page = self._nr_page(ctx, cmd)
-            if not page:
-                self.log('صفحه‌ی سامانه‌ی منابع طبیعی در مرورگر ربات باز نیست. اول «باز کردن سامانه» را بزنید.', awaiting=False, error='no page')
-                return
-            self.log('مرحله‌ی «%s»…' % NI_PHASE_FA[ph], phase='ni-' + ph)
-            getattr(self, 'ni_' + ph)(ctx, page, cmd)
-            if self.st.get('error'): return
-        self.st['resume'] = ''
-        self.log('پایان.', phase='end', awaiting=False)
-
-    def ni_login(self, ctx, page, cmd):
-        self.nr_login(ctx, page, cmd)               # same sign-in as the inquiry robot (mobile + SMS code by hand)
-
-    def _ni_rows(self, page, timeout=40):
-        def get():
-            for fr in self._frames(page):
-                try:
-                    fr.evaluate(LIB_JS); fr.evaluate(NI_JS)
-                    r = fr.evaluate('()=>__ni.rows()')
-                except Exception: continue
-                if r and r.get('rows'):
-                    r['fr'] = fr; return r
-            return None
-        return self.wait_for(get, timeout, 1.0)
-
-    def ni_nav(self, ctx, page, cmd):
-        """go to the list of requests: the menu text is a setting; when it is not found the person opens the list and presses «ادامه»"""
-        if self._ni_rows(page, 3): return
-        words = [w.strip() for w in (cmd.get('nav_text') or '').split('|') if w.strip()] or ['لیست درخواست', 'درخواست‌های من', 'کارتابل']
-        if self._nr_click(page, words, words[0], wait=10, optional=True): self._settle(page, 1500)
-        if self._ni_rows(page, 20): return
-        self._ask(page, 'فهرست درخواست‌ها (جدول پاسخ استعلام‌ها) را خودتان باز کنید و «ادامه» را بزنید.')
-        if not self._ni_rows(page, 15):
-            self._fail(page, 'جدول درخواست‌ها پیدا نشد.')
-
-    def ni_scan(self, ctx, page, cmd):
-        import random, hashlib, nrinq
-        seen = set(str(x) for x in (cmd.get('seen') or []))
-        new, skipped_seen, no_btn, failed, pageno, pages = 0, 0, 0, [], 1, 0
-        while True:
-            if self.stop_ev.is_set(): raise Stopped()
-            res = self._ni_rows(page)
-            if not res:
-                self._fail(page, 'ردیف‌های جدول درخواست‌ها پیدا نشد.'); return
-            if not pages:
-                tot = self._vk_total(page)
-                pages = max(1, -(-tot // max(1, len(res['rows'])))) if tot else 0
-            self.log('صفحه‌ی %d: %d ردیف.' % (pageno, len(res['rows'])))
-            for r in res['rows']:
-                if self.stop_ev.is_set(): raise Stopped()
-                key = hashlib.sha1('|'.join(r['cells']).encode('utf-8')).hexdigest()[:16]
-                if key in seen: skipped_seen += 1; continue
-                if not r.get('btn'): no_btn += 1; continue          # not answered yet: no download button
-                r['fr'] = res['fr']
-                raw = self._vk_pdf(ctx, page, r)
-                if not raw:
-                    failed.append(key); self.log('پاسخ ردیف «%s» دریافت نشد (بعداً دوباره امتحان می‌شود).' % ' '.join(r['cells'])[:50]); continue
-                try:
-                    if self.on_ni: self.on_ni({'key': key, 'cells': r['cells'], 'heads': r['heads'], 'pdf': raw})
-                except Exception as e:
-                    failed.append(key); self.log('ذخیره‌ی پاسخ ناموفق بود: %s' % str(e)[:100]); continue
-                seen.add(key); new += 1
-                self.log('پاسخ دریافت شد: %s' % ' '.join(r['cells'])[:60])
-                time.sleep(random.uniform(1.5, 3.0))
-            if pages and pageno >= pages: break
-            pageno += 1
-            sig = '|'.join('|'.join(x['cells']) for x in res['rows'])
-            if not self._vk_go(page, pageno):
-                if not pages: break
-                self._ask(page, 'نتوانستم به صفحه‌ی %d بروم. خودتان صفحه‌ی %d را باز کنید و «ادامه» را بزنید.' % (pageno, pageno))
-            def changed():
-                rr = self._ni_rows(page, 1)
-                return rr and '|'.join('|'.join(x['cells']) for x in rr['rows']) != sig
-            if not self.wait_for(changed, 20, 1.0):
-                self.log('صفحه‌ی %d باز نشد؛ پایان پیمایش.' % pageno); break
-        self.log('تمام شد: %d پاسخ جدید، %d از قبل دیده‌شده، %d ردیف بدون پاسخ%s.' % (new, skipped_seen, no_btn, ('، %d مورد ناموفق' % len(failed)) if failed else ''), awaiting=False)
