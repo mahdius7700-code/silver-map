@@ -12,7 +12,7 @@ try:
 except ImportError:
     pyzipper = None
 
-VERSION = 22
+VERSION = 23
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, 'data')
 FILES = os.path.join(DATA, 'files')
@@ -23,7 +23,7 @@ if sys.stdout is None or sys.stderr is None:   # pythonw (no console)
     sys.stdout = sys.stdout or _log
     sys.stderr = sys.stderr or _log
 KINDS = ['clients', 'cases', 'properties', 'installments', 'payments', 'notes', 'reminders', 'documents',
-         'expenses', 'smslog', 'inbox', 'vakalat', 'refmaps']
+         'expenses', 'smslog', 'inbox', 'vakalat', 'refmaps', 'nrans']
 CASE_CHILDREN = ('properties', 'installments', 'payments', 'notes', 'reminders', 'expenses', 'smslog')
 DEFAULT_SETTINGS = {
     'stages': ['عقد قرارداد', 'تکمیل مدارک', 'نقشه‌برداری', 'بنیاد مسکن', 'ثبت در سامانه', 'روزنامه', 'تحویل سند', 'تکمیل شد'],
@@ -39,7 +39,7 @@ DEFAULT_SETTINGS = {
     'nezam_rows': None, 'nezam_disclaimer': '', 'nezam_title': '', 'nezam_permit': '', 'aerial_url': '', 'aerial_attr': '© Esri',
     'url_vk': '', 'vk_type': 'وکالتنامه', 'vk_name_default': 'پیش‌فرض (خودمان)', 'vk_name_colleague': 'همکار',
     'inq_url': '', 'inq_method': 'POST', 'inq_headers': '', 'inq_body': '', 'inq_ok_path': '',
-    'url_nr': '', 'nr_sub': 'صدور گواهی ملی و مستثنیات',
+    'url_nr': '', 'nr_sub': 'صدور گواهی ملی و مستثنیات', 'ni_nav': '', 'ni_tol': 0.5,
     'survey_zone': 39, 'survey_datum': 'WGS84', 'survey_font': 'Tahoma', 'survey_company': 'گروه مهندسی سیلور مپ',
     'browser': 'chrome', 'lan_upload': True, 'lan_full': True, 'lan_ip': '',
     'sms_enabled': False, 'sms_key': '', 'sms_from': '', 'sms_managers': [], 'staff': [],
@@ -180,7 +180,7 @@ app.config['MAX_CONTENT_LENGTH'] = 200 * 1024 * 1024
 LOCAL = ('127.0.0.1', '::1')
 TRASH = os.path.join(FILES, '_trash')
 KIND_FA = {'clients': 'مشتری', 'cases': 'پرونده', 'properties': 'ملک', 'installments': 'قسط', 'payments': 'واریزی', 'notes': 'توضیح',
-           'reminders': 'یادآور', 'documents': 'مدرک', 'expenses': 'هزینه', 'inbox': 'فایل صندوق ورودی', 'vakalat': 'وکالتنامه', 'refmaps': 'نقشه رفع تداخل'}
+           'reminders': 'یادآور', 'documents': 'مدرک', 'expenses': 'هزینه', 'inbox': 'فایل صندوق ورودی', 'vakalat': 'وکالتنامه', 'refmaps': 'نقشه رفع تداخل', 'nrans': 'پاسخ استعلام منابع طبیعی'}
 IGNORE_DIFF = {'survey', 'stage_history'}
 SECRET_KEYS = ('tapin_token', 'sms_key', 'backup_password', 'inq_headers')
 
@@ -234,6 +234,7 @@ def brief(kind, d):
     if kind == 'inbox': return g('orig', '')
     if kind == 'vakalat': return (g('names', '') + ' ' + g('list_no', '')).strip()
     if kind == 'refmaps': return g('name', '')
+    if kind == 'nrans': return g('label', '')
     if kind in ('notes', 'reminders'): return (g('text', '') or '')[:30]
     if kind == 'properties': return g('title', '')
     if kind == 'expenses': return f"{money(g('amount') or 0)} {g('desc', '')}"
@@ -713,7 +714,10 @@ def scheduler():
 # ---------------------------------------------------------------- CRUD
 @app.route('/')
 def index():
-    return send_from_directory(app.static_folder, 'index.html')
+    with open(os.path.join(app.static_folder, 'index.html'), encoding='utf-8') as f: html = f.read()
+    if 'nrans.js' not in html:                       # the page of «پاسخ استعلام منابع طبیعی» lives in static/nrans.js
+        html = html.replace('</body>', '<script src="/static/nrans.js"></script></body>')
+    return Response(html, content_type='text/html; charset=utf-8')
 
 @app.route('/api/all')
 def all_():
@@ -786,7 +790,7 @@ def delete(kind, i):
     r = c.execute(f'SELECT * FROM {kind} WHERE id=?', (i,)).fetchone()
     if not r: c.close(); abort(404)
     d0 = json.loads(r['data'] or '{}'); cid = case_of(kind, i, r['parent'])
-    if kind in ('cases', 'payments', 'documents', 'vakalat', 'refmaps') and not role_ok() and not (kind == 'cases' and d0.get('temp')):
+    if kind in ('cases', 'payments', 'documents', 'vakalat', 'refmaps', 'nrans') and not role_ok() and not (kind == 'cases' and d0.get('temp')):
         c.close(); return forbid('حذف پرونده، مدرک و واریزی فقط برای مدیر مجاز است.')
     snap = {'rows': [{'kind': kind, 'id': r['id'], 'parent': r['parent'], 'data': r['data']}], 'files': []}
     desc = f"حذف {KIND_FA.get(kind, kind)}" + (f" «{brief(kind, d0)}»" if brief(kind, d0) else '')
@@ -799,7 +803,7 @@ def delete(kind, i):
             c.execute(f'DELETE FROM {k} WHERE parent=?', (i,))
     elif cid:
         desc += f" — {case_desc(c, cid)}"
-    if kind in ('documents', 'inbox', 'vakalat', 'refmaps'): snap['files'].append(d0.get('stored', ''))
+    if kind in ('documents', 'inbox', 'vakalat', 'refmaps', 'nrans'): snap['files'].append(d0.get('stored', ''))
     c.execute(f'DELETE FROM {kind} WHERE id=?', (i,)); c.commit()
     for f in snap['files']: trash_file(f)
     audit(c, 'delete', kind, i, cid, desc, snapshot=snap); c.close()
@@ -1835,6 +1839,116 @@ def vk_rematch():
             if vk_try_match(c, r['id']) == 'attached': n += 1
     c.close()
     return jsonify(ok=True, attached=n)
+
+# ---------------------------------------------------------------- answered natural-resources inquiries («نرم‌افزار منابع طبیعی»: answers -> match by area -> the plot's documents)
+import nrinq
+
+def ni_candidates(c, d, tol):
+    """properties of real (non-temporary) customers whose area equals an area found in the answer; the plate number breaks a tie.
+    Returns (exact, by_area): exact = the one property to attach to (or None)"""
+    areas = d.get('areas') or []; plates = set(d.get('plates') or [])
+    cands = []
+    for pr in c.execute('SELECT * FROM properties').fetchall():
+        p = json.loads(pr['data'] or '{}')
+        cs = get_row(c, 'cases', pr['parent'])
+        if not cs or cs.get('temp'): continue
+        cl = get_row(c, 'clients', cs['parent'])
+        if not cl or cl.get('temp'): continue
+        pa = nrinq.to_float(toen(p.get('area') or ''))
+        if pa is None or not any(nrinq.same_area(pa, a, tol) for a in areas): continue
+        pl = {x.lstrip('0') for x in (toen(p.get('main_plate') or ''), toen(p.get('sub_plate') or '')) if x and x.strip()}
+        cands.append({'prop_id': pr['id'], 'case_id': pr['parent'], 'client_id': cl['id'], 'plate_hit': bool(pl & plates),
+                      'name': (cl.get('first', '') + ' ' + cl.get('last', '')).strip(), 'title': p.get('title', ''), 'area': pa})
+    if len(cands) == 1: return cands[0], cands
+    hit = [x for x in cands if x['plate_hit']]
+    if len(hit) == 1: return hit[0], cands
+    return None, cands
+
+def ni_attach(c, rid, prop_id, uname='ربات منابع طبیعی'):
+    """copy the answer PDF into the documents of the property's case; returns the link dict or None"""
+    rr = c.execute('SELECT * FROM nrans WHERE id=?', (rid,)).fetchone(); pr = c.execute('SELECT * FROM properties WHERE id=?', (int(prop_id),)).fetchone()
+    if not rr or not pr: return None
+    d = json.loads(rr['data'] or '{}'); p = json.loads(pr['data'] or '{}'); case_id = pr['parent']
+    if any(x.get('prop_id') == pr['id'] for x in d.get('links', [])): return None
+    src = os.path.join(FILES, d.get('stored', ''))
+    if not os.path.isfile(src): return None
+    title = 'پاسخ استعلام منابع طبیعی — ' + (p.get('title') or 'ملک')
+    did = doc_add(c, case_id, title, '.pdf', open(src, 'rb').read(), {'kind': 'other', 'prop': str(pr['id']), 'ni': rid}, uname=uname)
+    cs = get_row(c, 'cases', case_id) or {}; cl = get_row(c, 'clients', cs.get('parent')) or {}
+    link = {'prop_id': pr['id'], 'case_id': case_id, 'doc_id': did, 'name': (cl.get('first', '') + ' ' + cl.get('last', '')).strip()}
+    d.setdefault('links', []).append(link); d['status'] = 'attached'; d['label'] = d.get('label') or title
+    c.execute('UPDATE nrans SET data=? WHERE id=?', (json.dumps(d, ensure_ascii=False), rid)); c.commit()
+    return link
+
+def ni_try_match(c, rid):
+    """auto-match one answer with our plots. attached = exactly one plot fits; review = several fit; box = none fits (stays in the box)"""
+    rr = c.execute('SELECT * FROM nrans WHERE id=?', (rid,)).fetchone()
+    d = json.loads(rr['data'] or '{}')
+    if d.get('status') == 'attached' or not d.get('areas'): return d.get('status', 'box')
+    best, cands = ni_candidates(c, d, float(settings(c).get('ni_tol') or 0.5))
+    if best and ni_attach(c, rid, best['prop_id']): return 'attached'
+    rr = c.execute('SELECT * FROM nrans WHERE id=?', (rid,)).fetchone(); d = json.loads(rr['data'] or '{}')
+    d['status'] = 'review' if cands else 'box'; d['cands'] = cands
+    c.execute('UPDATE nrans SET data=? WHERE id=?', (json.dumps(d, ensure_ascii=False), rid)); c.commit()
+    return d['status']
+
+def save_ni_record(rec):
+    """called by the robot for every answer PDF it downloaded: save the file, read the areas, try to match"""
+    c = db(); raw = rec['pdf']; stored = uuid.uuid4().hex + '.pdf'
+    with open(os.path.join(FILES, stored), 'wb') as f: f.write(raw)
+    info = nrinq.analyze(nrinq.pdf_text(raw), rec.get('cells') or [], rec.get('heads') or [])
+    label = ' — '.join(x for x in (rec.get('cells') or []) if x)[:120] or 'پاسخ استعلام'
+    d = {'key': rec['key'], 'cells': rec.get('cells') or [], 'heads': rec.get('heads') or [], 'stored': stored, 'label': label, 'found': today_j(),
+         'areas': info['areas'], 'plates': info['plates'], 'runs': info['runs'], 'status': 'box', 'links': [], 'cands': [],
+         'note': '' if info['areas'] else 'مساحتی در متن پاسخ پیدا نشد (شاید PDF اسکن است): دستی بررسی شود.'}
+    cur = c.execute('INSERT INTO nrans(parent,data) VALUES(NULL,?)', (json.dumps(d, ensure_ascii=False),)); c.commit(); rid = cur.lastrowid
+    audit(c, 'create', 'nrans', rid, None, f'دریافت پاسخ استعلام منابع طبیعی «{label}»', user={}, uname='ربات منابع طبیعی')
+    ni_try_match(c, rid)
+    c.close(); schedule_backup()
+
+bot.on_ni = save_ni_record
+
+@app.route('/api/bot/ni', methods=['POST'])
+def bot_ni():
+    b = request.json or {}
+    c = db(); st = settings(c); botmod.PREFER = st.get('browser', 'chrome')
+    url = (st.get('url_nr') or '').strip()
+    if not url: c.close(); return jsonify(ok=False, msg='آدرس سامانه‌ی استعلام منابع طبیعی را در تنظیمات وارد کنید.')
+    start = b.get('start', 'login')
+    if start not in botmod.NI_PHASES: c.close(); return jsonify(ok=False, msg='مرحله‌ی شروع نامعتبر است.')
+    seen = [json.loads(r['data'] or '{}').get('key') for r in c.execute('SELECT data FROM nrans')]
+    audit(c, 'bot', 'nrans', None, None, f'ربات دریافت پاسخ استعلام‌های منابع طبیعی — شروع از «{botmod.NI_PHASE_FA.get(start, start)}»'); c.close()
+    return jsonify(bot.start_ni({'url': url, 'start': start, 'seen': [x for x in seen if x], 'nav_text': (st.get('ni_nav') or '').strip()}))
+
+@app.route('/api/nrans/file/<int:rid>')
+def ni_file(rid):
+    c = db(); r = c.execute('SELECT * FROM nrans WHERE id=?', (rid,)).fetchone(); c.close()
+    if not r: abort(404)
+    d = json.loads(r['data'] or '{}'); p = os.path.join(FILES, os.path.basename(d.get('stored', '')))
+    if not os.path.isfile(p): abort(404)
+    return send_file(p, as_attachment=request.args.get('dl') == '1', download_name='nr-answer-%d.pdf' % rid, mimetype='application/pdf')
+
+@app.route('/api/nrans/match', methods=['POST'])
+def ni_match():
+    """the «تطبیق» button: try again every answer that is still in the box / waiting for review (e.g. after adding a customer)"""
+    c = db(); n = 0; left = 0
+    for r in c.execute('SELECT id,data FROM nrans').fetchall():
+        d = json.loads(r['data'] or '{}')
+        if d.get('status') in ('box', 'review') and d.get('areas'):
+            if ni_try_match(c, r['id']) == 'attached': n += 1
+            else: left += 1
+    c.close()
+    if n: schedule_backup()
+    return jsonify(ok=True, attached=n, left=left)
+
+@app.route('/api/nrans/attach', methods=['POST'])
+def ni_attach_api():
+    b = request.json or {}; c = db()
+    u = cur_user()
+    link = ni_attach(c, int(b.get('id') or 0), int(b.get('property_id') or 0), uname=((u or {}).get('first', '') + ' ' + (u or {}).get('last', '')).strip() or 'کاربر')
+    c.close()
+    if link: schedule_backup()
+    return jsonify(ok=bool(link), link=link, msg='' if link else 'ضمیمه نشد (قطعه پیدا نشد یا قبلاً ضمیمه شده).')
 
 # ---------------------------------------------------------------- identity inquiry (configurable API; manual entry always stays possible)
 def _inq_sub(tpl, vals):
