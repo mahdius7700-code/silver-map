@@ -15,7 +15,15 @@
 
   /* ---- hook into the router and applyRole of index.html ---- */
   const _route = window.route, _apply = window.applyRole;
-  window.applyRole = function () { _apply.apply(this, arguments); badge(); };
+  /* the page's own version number is fixed in index.html (22); show the number the server really runs instead */
+  let serverVer = null;
+  fetch('/api/version').then(r => r.json()).then(j => { serverVer = j.version; applyRole(); }).catch(() => {});
+  window.applyRole = function () {
+    _apply.apply(this, arguments);
+    const v = document.getElementById('ver');
+    if (v && serverVer) v.textContent = 'نسخه ' + fd(serverVer);
+    badge();
+  };
   window.route = function () {
     const h = location.hash || '#/dash';
     if (!h.startsWith('#/nrans')) return _route.apply(this, arguments);
