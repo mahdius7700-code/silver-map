@@ -12,7 +12,7 @@ try:
 except ImportError:
     pyzipper = None
 
-VERSION = 24
+VERSION = 25
 BASE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(BASE, 'data')
 FILES = os.path.join(DATA, 'files')
@@ -27,7 +27,7 @@ KINDS = ['clients', 'cases', 'properties', 'installments', 'payments', 'notes', 
 CASE_CHILDREN = ('properties', 'installments', 'payments', 'notes', 'reminders', 'expenses', 'smslog')
 DEFAULT_SETTINGS = {
     'stages': ['عقد قرارداد', 'تکمیل مدارک', 'نقشه‌برداری', 'بنیاد مسکن', 'ثبت در سامانه', 'روزنامه', 'تحویل سند', 'تکمیل شد'],
-    'url': '', 'backup_dir': '', 'backup_dir2': '', 'backup_password': '', 'open_browser': True, 'stage_alert_days': 30,
+    'url': '', 'backup_dir': '', 'backup_dir2': '', 'cloud_cmd': '', 'backup_password': '', 'open_browser': True, 'stage_alert_days': 30,
     'checklist': ['کارت ملی', 'شناسنامه', 'سند مالکیت', 'قرارداد امضاشده'],
     'contract_template': '',
     'tapin_token': '', 'tapin_shop_id': '', 'tapin_base': 'https://api.tapin.ir/api/v2/public',
@@ -182,7 +182,7 @@ TRASH = os.path.join(FILES, '_trash')
 KIND_FA = {'clients': 'مشتری', 'cases': 'پرونده', 'properties': 'ملک', 'installments': 'قسط', 'payments': 'واریزی', 'notes': 'توضیح',
            'reminders': 'یادآور', 'documents': 'مدرک', 'expenses': 'هزینه', 'inbox': 'فایل صندوق ورودی', 'vakalat': 'وکالتنامه', 'refmaps': 'نقشه رفع تداخل', 'nrans': 'پاسخ استعلام منابع طبیعی'}
 IGNORE_DIFF = {'survey', 'stage_history'}
-SECRET_KEYS = ('tapin_token', 'sms_key', 'backup_password', 'inq_headers')
+SECRET_KEYS = ('tapin_token', 'sms_key', 'backup_password', 'inq_headers', 'cloud_cmd')
 
 def users_exist(c): return c.execute('SELECT 1 FROM users LIMIT 1').fetchone() is not None
 
@@ -513,6 +513,36 @@ def cloud_copy(st, d, names):
         except Exception: pass
     return d2
 
+CLOUD_HIST = []          # the last cloud-command runs: {'ts','file','ok','msg'}
+CLOUD_LOG = os.path.join(DATA, 'cloud.log')
+
+def cloud_upload(paths):
+    """run the cloud command the settings hold for each backup ZIP.
+    {file} is replaced by the ZIP path in quotes, {path} without quotes. Any tool works:
+    rclone (S3 / Drive / Dropbox / WebDAV / SFTP / ...), scp, rsync, curl (WebDAV), ftp, or a .bat."""
+    c = db(); st = settings(c); c.close()
+    cmd = (st.get('cloud_cmd') or '').strip()
+    if not cmd: return
+    for p in paths:
+        if not os.path.isfile(p): continue
+        line = cmd.replace('{file}', '"' + p + '"').replace('{path}', p)
+        ts = dt.datetime.now().strftime('%Y-%m-%d %H:%M')
+        try:
+            r = subprocess.run(line, shell=True, capture_output=True, timeout=1800,
+                               creationflags=(0x08000000 if os.name == 'nt' else 0))
+            out = ((r.stdout or b'').decode('utf-8', 'ignore') + (r.stderr or b'').decode('utf-8', 'ignore')).strip()
+            ok = r.returncode == 0
+        except Exception as e:
+            ok, out = False, str(e)
+        h = {'ts': ts, 'file': os.path.basename(p), 'ok': ok, 'msg': out[-600:]}
+        CLOUD_HIST.append(h); del CLOUD_HIST[:-20]
+        try:
+            with open(CLOUD_LOG, 'a', encoding='utf-8') as f:
+                f.write(f"{ts} {'OK' if ok else 'FAIL'} {h['file']}\n{out[-2000:]}\n")
+        except Exception: pass
+        print('cloud upload', 'ok' if ok else 'failed', h['file'], out[:200])
+        if not ok: break
+
 def open_zip(path, mode, pw=''):
     if pyzipper and (pw or mode == 'r'):
         z = pyzipper.AESZipFile(path, mode, compression=zipfile.ZIP_DEFLATED,
@@ -547,6 +577,9 @@ def make_backup(kind='manual'):
         for f in dailies[:-30]:
             os.remove(os.path.join(d, f))
         cloud_copy(st, d, names)
+        if (st.get('cloud_cmd') or '').strip():
+            threading.Thread(target=cloud_upload, daemon=True,
+                             args=([os.path.join(d, n) for n in names],)).start()
         return names[0]
 
 def schedule_backup():
@@ -599,9 +632,45 @@ def backup_list():
     d2 = backup_dir2(st); cloud = lst(d2)
     return jsonify(dir=d, same_drive=same_drive(d), items=items, aes=bool(pyzipper),
                    dir2=d2, cloud=cloud[:5], cloud_n=len(cloud), cloud_auto=bool(d2) and not own,
-                   cloud_root=cloud_root(),
+                   cloud_root=cloud_root(), cloud_cmd=(st.get('cloud_cmd') or ''),
+                   cloud_hist=[dict(h) for h in reversed(CLOUD_HIST[-8:])],
                    cloud_same=bool(d2) and os.path.abspath(d2) == os.path.abspath(d),
                    cloud_same_drive=bool(d2) and same_drive(d2))
+
+@app.route('/api/backup/cmd', methods=['POST'])
+def backup_cmd():
+    """the command that uploads each backup ZIP to any cloud server (rclone / scp / curl / ftp / .bat)"""
+    if not role_ok(): return forbid()
+    cmd = ((request.json or {}).get('cmd') or '').strip()
+    c = db(); set_raw(c, 'cloud_cmd', cmd)
+    if cmd: audit(c, 'settings', '', None, None, 'تنظیم دستور آپلود پشتیبان به سرور ابری')
+    c.close()
+    return jsonify(ok=True, cmd=cmd)
+
+@app.route('/api/backup/cmd/test', methods=['POST'])
+def backup_cmd_test():
+    """run the command once on the newest backup file and return what the tool printed"""
+    if not role_ok(): return forbid()
+    cmd = ((request.json or {}).get('cmd') or '').strip()
+    if not cmd: return jsonify(ok=False, msg='دستور خالی است.')
+    d = backup_dir(); zips = sorted((os.path.join(d, f) for f in os.listdir(d) if f.endswith('.zip')),
+                                   key=os.path.getmtime, reverse=True)
+    if not zips:
+        try: make_backup('manual')
+        except Exception as e: return jsonify(ok=False, msg='اول پشتیبان‌گیری انجام نشد: ' + str(e))
+        zips = sorted((os.path.join(d, f) for f in os.listdir(d) if f.endswith('.zip')),
+                      key=os.path.getmtime, reverse=True)
+    if not zips: return jsonify(ok=False, msg='فایل پشتیبانی پیدا نشد.')
+    p = zips[0]; line = cmd.replace('{file}', '"' + p + '"').replace('{path}', p)
+    try:
+        r = subprocess.run(line, shell=True, capture_output=True, timeout=1800,
+                           creationflags=(0x08000000 if os.name == 'nt' else 0))
+    except Exception as e:
+        return jsonify(ok=False, msg='اجرا نشد: ' + str(e))
+    out = ((r.stdout or b'').decode('utf-8', 'ignore') + (r.stderr or b'').decode('utf-8', 'ignore')).strip()
+    if r.returncode == 0:
+        return jsonify(ok=True, file=os.path.basename(p), out=out[-1500:])
+    return jsonify(ok=False, msg='دستور با خطا تمام شد (' + str(r.returncode) + ').', out=out[-1500:])
 
 @app.route('/api/backup/run', methods=['POST'])
 def backup_run():
